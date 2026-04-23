@@ -1,6 +1,5 @@
-#include "tools/jotpluggler/app.h"
-#include "tools/jotpluggler/car_fingerprint_to_dbc.h"
-#include "tools/jotpluggler/common.h"
+#include "tools/jotpluggler/jotpluggler.h"
+#include "tools/jotpluggler/app_common.h"
 
 #include <capnp/dynamic.h>
 #include <kj/exception.h>
@@ -206,15 +205,14 @@ struct LoadStats {
   mutable std::mutex progress_mutex;
 };
 
-// Skip individual messages that our local Cap'n Proto schema can't project,
-// such as logs recorded by a newer build.
+// Skip individual messages our local schema can't project, which can happen
+// when loading logs from a newer build.
 template <typename Fn>
 void with_parseable_event(kj::ArrayPtr<const capnp::word> data, Fn &&fn) {
   try {
     capnp::FlatArrayMessageReader event_reader(data);
     fn(event_reader.getRoot<cereal::Event>());
   } catch (const kj::Exception &) {
-    return;
   }
 }
 
@@ -258,7 +256,7 @@ const std::string &selected_log_path(const SegmentLogs &segment, LogSelector sel
 
 RouteSelection parse_route_selection(std::string route_name) {
   RouteSelection route = {};
-  route_name = util::strip(route_name);
+  route_name = trim_copy(route_name);
   if (route_name.size() >= 2 && route_name[route_name.size() - 2] == '/'
       && is_log_selector_char(static_cast<char>(std::tolower(route_name.back())))) {
     route.selector = parse_log_selector_char(static_cast<char>(std::tolower(route_name.back())));
@@ -397,15 +395,50 @@ RouteIdentifier make_route_identifier(const RouteSelection &route, const std::ma
   return route_id;
 }
 
+std::string basedir() {
+  if (const char *env_basedir = std::getenv("BASEDIR"); env_basedir != nullptr && std::strlen(env_basedir) > 0) {
+    return env_basedir;
+  }
+#ifdef JOTP_REPO_ROOT
+  return JOTP_REPO_ROOT;
+#else
+  return fs::current_path().string();
+#endif
+}
+
+const std::unordered_map<std::string, std::string> &car_fingerprint_to_dbc_map() {
+  static const std::unordered_map<std::string, std::string> map = []() {
+    std::unordered_map<std::string, std::string> out;
+    const fs::path json_path = fs::path(basedir()) / "tools" / "cabana" / "dbc" / "car_fingerprint_to_dbc.json";
+    const std::string raw = util::read_file(json_path.string());
+    if (raw.empty()) return out;
+    std::string parse_error;
+    const json11::Json parsed = json11::Json::parse(raw, parse_error);
+    if (!parse_error.empty() || !parsed.is_object()) {
+      return out;
+    }
+    for (const auto &[fingerprint, dbc] : parsed.object_items()) {
+      if (dbc.is_string() && !dbc.string_value().empty()) {
+        out.emplace(fingerprint, dbc.string_value());
+      }
+    }
+    return out;
+  }();
+  return map;
+}
+
 std::string detect_dbc_for_fingerprint(std::string_view car_fingerprint) {
-  return std::string(dbc_for_car_fingerprint(car_fingerprint));
+  if (car_fingerprint.empty()) return {};
+  const auto &map = car_fingerprint_to_dbc_map();
+  auto it = map.find(std::string(car_fingerprint));
+  return it == map.end() ? std::string() : it->second;
 }
 
 std::vector<std::string> available_dbc_names_impl() {
   std::set<std::string> names;
   for (const fs::path &dbc_dir : {
-         repo_root() / "opendbc" / "dbc",
-         repo_root() / "tools" / "jotpluggler" / "generated_dbcs",
+         fs::path(basedir()) / "opendbc" / "dbc",
+         fs::path(basedir()) / "tools" / "jotpluggler" / "generated_dbcs",
        }) {
     if (fs::exists(dbc_dir) && fs::is_directory(dbc_dir)) {
       for (const auto &entry : fs::directory_iterator(dbc_dir)) {
@@ -416,9 +449,9 @@ std::vector<std::string> available_dbc_names_impl() {
       }
     }
   }
-  for (const auto &[_, dbc_name] : kCarFingerprintToDbc) {
+  for (const auto &[_, dbc_name] : car_fingerprint_to_dbc_map()) {
     if (!dbc_name.empty()) {
-      names.insert(std::string(dbc_name));
+      names.insert(dbc_name);
     }
   }
   return std::vector<std::string>(names.begin(), names.end());
@@ -426,8 +459,8 @@ std::vector<std::string> available_dbc_names_impl() {
 
 fs::path resolve_dbc_path(const std::string &dbc_name) {
   for (const fs::path &candidate : {
-         repo_root() / "opendbc" / "dbc" / (dbc_name + ".dbc"),
-         repo_root() / "tools" / "jotpluggler" / "generated_dbcs" / (dbc_name + ".dbc"),
+         fs::path(basedir()) / "opendbc" / "dbc" / (dbc_name + ".dbc"),
+         fs::path(basedir()) / "tools" / "jotpluggler" / "generated_dbcs" / (dbc_name + ".dbc"),
        }) {
     if (fs::exists(candidate)) return candidate;
   }
@@ -1288,8 +1321,6 @@ void append_event_fast_reader(cereal::Event::Which which,
     return;
   }
   const ResolvedService &service = *schema.by_which[which_index];
-  const capnp::DynamicStruct::Reader dynamic_event(event);
-  const capnp::DynamicValue::Reader payload = dynamic_event.get(service.union_field);
   const double tm = static_cast<double>(event.getLogMonoTime()) / 1.0e9 - time_offset;
   append_fixed_scalar_point(&series->fixed_series[static_cast<size_t>(service.valid_slot)],
                             tm,
@@ -1338,7 +1369,8 @@ void append_event_fast_reader(cereal::Event::Which which,
     }
   }
 
-  append_fast_node(service.payload, payload, tm, series);
+  const capnp::DynamicStruct::Reader dynamic_event(event);
+  append_fast_node(service.payload, dynamic_event.get(service.union_field), tm, series);
 }
 
 void append_event_fast(cereal::Event::Which which,
@@ -2029,9 +2061,8 @@ void StreamAccumulator::setDbcName(const std::string &dbc_name) {
   impl_->refresh_dbc();
 }
 
-void StreamAccumulator::appendEvent(kj::ArrayPtr<const capnp::word> data) {
+void StreamAccumulator::appendEvent(cereal::Event::Which which, kj::ArrayPtr<const capnp::word> data) {
   with_parseable_event(data, [&](const cereal::Event::Reader &event) {
-    const cereal::Event::Which which = event.which();
     const double boot_time = static_cast<double>(event.getLogMonoTime()) / 1.0e9;
     if (!impl_->time_offset.has_value()) {
       impl_->time_offset = boot_time;

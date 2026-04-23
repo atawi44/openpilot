@@ -1,8 +1,8 @@
-#include "tools/jotpluggler/app.h"
-#include "tools/jotpluggler/camera.h"
-#include "tools/jotpluggler/common.h"
-#include "tools/jotpluggler/internal.h"
-#include "tools/jotpluggler/map.h"
+#include "tools/jotpluggler/jotpluggler.h"
+#include "tools/jotpluggler/app_camera.h"
+#include "tools/jotpluggler/app_common.h"
+#include "tools/jotpluggler/app_internal.h"
+#include "tools/jotpluggler/app_map.h"
 #include "system/hardware/hw.h"
 #include "imgui_impl_glfw.h"
 
@@ -18,6 +18,9 @@
 #include <cfloat>
 #include <cstring>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -29,23 +32,80 @@
 
 #include "third_party/json11/json11.hpp"
 
-namespace fs = std::filesystem;
-
 constexpr const char *UNTITLED_PANE_TITLE = "...";
 ImFont *g_ui_font = nullptr;
 ImFont *g_ui_bold_font = nullptr;
 ImFont *g_mono_font = nullptr;
+
+const fs::path &repo_root() {
+  static const fs::path root = []() -> fs::path {
+#ifdef JOTP_REPO_ROOT
+    return JOTP_REPO_ROOT;
+#else
+    std::array<char, 4096> buf = {};
+    const ssize_t count = readlink("/proc/self/exe", buf.data(), buf.size() - 1);
+    if (count <= 0) throw std::runtime_error("Unable to resolve executable path");
+    return fs::path(std::string(buf.data(), static_cast<size_t>(count))).parent_path().parent_path().parent_path();
+#endif
+  }();
+  return root;
+}
+
+std::optional<fs::path> jetbrains_mono_font_path() {
+  const char *home = std::getenv("HOME");
+  std::vector<fs::path> candidates;
+  if (home != nullptr) {
+    candidates.push_back(fs::path(home) / ".local/share/fonts/fonts/ttf/JetBrainsMono-Regular.ttf");
+    candidates.push_back(fs::path(home) / ".local/share/fonts/fonts/variable/JetBrainsMono[wght].ttf");
+  }
+  candidates.push_back(fs::path("/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"));
+  for (const fs::path &candidate : candidates) {
+    if (fs::exists(candidate)) return candidate;
+  }
+  return std::nullopt;
+}
+
+std::optional<fs::path> inter_font_path() {
+  std::vector<fs::path> candidates = {
+    repo_root() / "selfdrive" / "assets" / "fonts" / "Inter-Regular.ttf",
+    repo_root() / "selfdrive" / "ui" / "installer" / "inter-ascii.ttf",
+  };
+  for (const fs::path &candidate : candidates) {
+    if (fs::exists(candidate)) return candidate;
+  }
+  return std::nullopt;
+}
+
+std::optional<fs::path> inter_semibold_font_path() {
+  const fs::path candidate = repo_root() / "selfdrive" / "assets" / "fonts" / "Inter-SemiBold.ttf";
+  if (fs::exists(candidate)) {
+    return candidate;
+  }
+  return std::nullopt;
+}
 
 std::string layout_name_from_arg(const std::string &layout_arg) {
   const fs::path raw(layout_arg);
   if (raw.extension() == ".xml" || raw.extension() == ".json") {
     return raw.stem().string();
   }
-  if (raw.filename() != raw) {
-    return raw.filename().replace_extension("").string();
-  }
+  if (raw.filename() != raw) return raw.filename().replace_extension("").string();
   fs::path stem_path = raw;
   return stem_path.replace_extension("").string();
+}
+
+fs::path resolve_layout_path(const std::string &layout_arg) {
+  const fs::path direct(layout_arg);
+  if (fs::exists(direct)) {
+    if (direct.extension() == ".json") return fs::absolute(direct);
+    const fs::path sibling_json = direct.parent_path() / (direct.stem().string() + ".json");
+    if (direct.extension() == ".xml" && fs::exists(sibling_json)) {
+      return fs::absolute(sibling_json);
+    }
+  }
+  const fs::path candidate = repo_root() / "tools" / "jotpluggler" / "layouts" / (layout_name_from_arg(layout_arg) + ".json");
+  if (!fs::exists(candidate)) throw std::runtime_error("Unknown layout: " + layout_arg);
+  return candidate;
 }
 
 fs::path layouts_dir() {
@@ -79,26 +139,12 @@ fs::path autosave_dir() {
   return layouts_dir() / ".jotpluggler_autosave";
 }
 
-fs::path resolve_layout_path(const std::string &layout_arg) {
-  const fs::path direct(layout_arg);
-  if (fs::exists(direct)) {
-    if (direct.extension() == ".json") return fs::absolute(direct);
-    const fs::path sibling_json = direct.parent_path() / (direct.stem().string() + ".json");
-    if (direct.extension() == ".xml" && fs::exists(sibling_json)) {
-      return fs::absolute(sibling_json);
-    }
-  }
-  const fs::path candidate = layouts_dir() / (layout_name_from_arg(layout_arg) + ".json");
-  if (!fs::exists(candidate)) throw std::runtime_error("Unknown layout: " + layout_arg);
-  return candidate;
-}
-
 fs::path autosave_path_for_layout(const fs::path &layout_path) {
   const std::string stem = layout_path.empty() ? "untitled" : layout_path.stem().string();
   return autosave_dir() / (sanitize_layout_stem(stem) + ".json");
 }
 
-std::vector<std::string> available_layout_names() {
+std::vector<std::string> scan_layout_names() {
   std::vector<std::string> names;
   const fs::path root = layouts_dir();
   if (!fs::exists(root) || !fs::is_directory(root)) {
@@ -112,6 +158,39 @@ std::vector<std::string> available_layout_names() {
   }
   std::sort(names.begin(), names.end());
   return names;
+}
+
+std::vector<std::string> available_layout_names() {
+  return scan_layout_names();
+}
+
+void run_or_throw(const std::string &command, const std::string &action) {
+  const int ret = std::system(command.c_str());
+  if (ret != 0) throw std::runtime_error(action + " failed with exit code " + std::to_string(ret));
+}
+
+const char *stream_source_kind_label(StreamSourceKind kind) {
+  switch (kind) {
+    case StreamSourceKind::CerealRemote: return "Remote (ZMQ)";
+    case StreamSourceKind::Panda: return "Panda";
+    case StreamSourceKind::SocketCan: return "SocketCAN";
+    case StreamSourceKind::CerealLocal:
+    default: return "Local (MSGQ)";
+  }
+}
+
+std::string stream_source_target_label(const StreamSourceConfig &source) {
+  switch (source.kind) {
+    case StreamSourceKind::CerealRemote:
+      return source.address.empty() ? std::string("127.0.0.1") : source.address;
+    case StreamSourceKind::Panda:
+      return source.panda.serial.empty() ? std::string("auto") : source.panda.serial;
+    case StreamSourceKind::SocketCan:
+      return source.socketcan.device.empty() ? std::string("can0") : source.socketcan.device;
+    case StreamSourceKind::CerealLocal:
+    default:
+      return "127.0.0.1";
+  }
 }
 
 void refresh_replaced_layout_ui(AppSession *session, UiState *state, bool mark_docks) {
@@ -136,8 +215,13 @@ void start_new_layout(AppSession *session, UiState *state, const std::string &st
 }
 
 bool is_decoded_can_series_path(std::string_view path) {
-  const std::string value(path);
-  return util::starts_with(value, "/can/") || util::starts_with(value, "/sendcan/");
+  return path.rfind("/can/", 0) == 0 || path.rfind("/sendcan/", 0) == 0;
+}
+
+std::optional<CanServiceKind> parse_can_service_kind(std::string_view service) {
+  if (service == "can") return CanServiceKind::Can;
+  if (service == "sendcan") return CanServiceKind::Sendcan;
+  return std::nullopt;
 }
 
 bool apply_route_can_decode_update(AppSession *session, UiState *state);
@@ -145,10 +229,9 @@ bool apply_route_can_decode_update(AppSession *session, UiState *state);
 void rebuild_series_lookup_preserving_formats(AppSession *session,
                                               std::string_view updated_prefix,
                                               bool refresh_updated_formats_only) {
-  const std::string prefix(updated_prefix);
   if (!updated_prefix.empty()) {
     for (auto it = session->route_data.series_formats.begin(); it != session->route_data.series_formats.end();) {
-      if (util::starts_with(it->first, prefix)) {
+      if (it->first.rfind(updated_prefix, 0) == 0) {
         it = session->route_data.series_formats.erase(it);
       } else {
         ++it;
@@ -160,7 +243,7 @@ void rebuild_series_lookup_preserving_formats(AppSession *session,
   for (RouteSeries &series : session->route_data.series) {
     session->series_by_path.emplace(series.path, &series);
     if (refresh_updated_formats_only) {
-      if (!updated_prefix.empty() && util::starts_with(series.path, prefix)) {
+      if (!updated_prefix.empty() && series.path.rfind(updated_prefix, 0) == 0) {
         const bool enum_like = session->route_data.enum_info.find(series.path) != session->route_data.enum_info.end();
         session->route_data.series_formats[series.path] = compute_series_format(series.values, enum_like);
       }
@@ -169,6 +252,84 @@ void rebuild_series_lookup_preserving_formats(AppSession *session,
       session->route_data.series_formats[series.path] = compute_series_format(series.values, enum_like);
     }
   }
+}
+
+bool apply_route_can_message_decode_update(AppSession *session, UiState *state, const CabanaSignalEditorState &signal) {
+  const std::string active_dbc_name = !session->dbc_override.empty() ? session->dbc_override : session->route_data.dbc_name;
+  if (!active_dbc_name.empty() && !load_dbc_by_name(active_dbc_name).has_value()) {
+    state->error_text = "DBC not found: " + active_dbc_name;
+    state->open_error_popup = true;
+    return false;
+  }
+  const std::optional<CanServiceKind> service = parse_can_service_kind(signal.service);
+  if (!service.has_value()) {
+    return apply_route_can_decode_update(session, state);
+  }
+  const auto message_it = std::find_if(session->route_data.can_messages.begin(), session->route_data.can_messages.end(),
+                                       [&](const CanMessageData &message) {
+                                         return message.id.service == *service
+                                             && message.id.bus == static_cast<uint8_t>(signal.bus)
+                                             && message.id.address == signal.message_address;
+                                       });
+  if (message_it == session->route_data.can_messages.end()) {
+    return apply_route_can_decode_update(session, state);
+  }
+
+  std::unordered_map<std::string, EnumInfo> message_enum_info;
+  std::vector<RouteSeries> message_series = decode_can_messages({*message_it}, active_dbc_name, &message_enum_info);
+  const std::string prefix = "/" + signal.service + "/" + std::to_string(signal.bus) + "/" + signal.message_name + "/";
+  const bool paths_changed = signal.creating || signal.original_signal_name != signal.signal_name;
+
+  std::vector<RouteSeries> updated_series;
+  updated_series.reserve(session->route_data.series.size() + message_series.size());
+  for (RouteSeries &series : session->route_data.series) {
+    if (series.path.rfind(prefix, 0) != 0) {
+      updated_series.push_back(std::move(series));
+    }
+  }
+  for (RouteSeries &series : message_series) {
+    updated_series.push_back(std::move(series));
+  }
+  std::sort(updated_series.begin(), updated_series.end(), [](const RouteSeries &a, const RouteSeries &b) {
+    return a.path < b.path;
+  });
+
+  std::unordered_map<std::string, EnumInfo> updated_enum_info;
+  updated_enum_info.reserve(session->route_data.enum_info.size() + message_enum_info.size());
+  for (auto &[path, info] : session->route_data.enum_info) {
+    if (path.rfind(prefix, 0) != 0) {
+      updated_enum_info.emplace(path, std::move(info));
+    }
+  }
+  for (auto &[path, info] : message_enum_info) {
+    updated_enum_info[path] = std::move(info);
+  }
+
+  session->route_data.series = std::move(updated_series);
+  session->route_data.enum_info = std::move(updated_enum_info);
+  if (paths_changed) {
+    session->route_data.paths.clear();
+    session->route_data.paths.reserve(session->route_data.series.size());
+    for (const RouteSeries &series : session->route_data.series) {
+      session->route_data.paths.push_back(series.path);
+    }
+    std::sort(session->route_data.paths.begin(), session->route_data.paths.end());
+    session->route_data.paths.erase(std::unique(session->route_data.paths.begin(), session->route_data.paths.end()),
+                                    session->route_data.paths.end());
+    session->route_data.roots = collect_route_roots_for_paths(session->route_data.paths);
+  }
+  rebuild_series_lookup_preserving_formats(session, prefix, true);
+  if (paths_changed) {
+    if (state->view_mode == AppViewMode::Plot) {
+      rebuild_browser_nodes(session, state);
+      state->browser_nodes_dirty = false;
+    } else {
+      state->browser_nodes_dirty = true;
+    }
+  }
+  rebuild_cabana_messages(session);
+  refresh_all_custom_curves(session, state);
+  return true;
 }
 
 bool apply_route_can_decode_update(AppSession *session, UiState *state) {
@@ -218,6 +379,7 @@ bool apply_route_can_decode_update(AppSession *session, UiState *state) {
 
   rebuild_route_index(session);
   rebuild_browser_nodes(session, state);
+  rebuild_cabana_messages(session);
   refresh_all_custom_curves(session, state);
   sync_camera_feeds(session);
   return true;
@@ -228,7 +390,10 @@ void apply_dbc_override_change(AppSession *session, UiState *state, const std::s
   if (session->data_mode == SessionDataMode::Stream) {
     start_stream_session(session, state, session->stream_source, session->stream_buffer_seconds, false);
   } else if (!session->route_name.empty()) {
-    const bool ok = apply_route_can_decode_update(session, state);
+    const bool can_patch_single_message = state->cabana_signal_editor.loaded && state->cabana_signal_editor.message_address != 0;
+    const bool ok = can_patch_single_message
+                 ? apply_route_can_message_decode_update(session, state, state->cabana_signal_editor)
+                 : apply_route_can_decode_update(session, state);
     if (ok) {
       state->status_text = dbc_override.empty() ? "DBC auto-detect enabled" : "DBC set to " + dbc_override;
     } else {
@@ -249,7 +414,9 @@ void configure_style() {
   g_ui_font = nullptr;
   g_ui_bold_font = nullptr;
   g_mono_font = nullptr;
-  const fs::path fonts_dir = repo_root() / "selfdrive" / "assets" / "fonts";
+  const std::optional<fs::path> ui_font_path = inter_font_path();
+  const std::optional<fs::path> ui_bold_font_path = inter_semibold_font_path();
+  const std::optional<fs::path> mono_font_path = jetbrains_mono_font_path();
   ImFontConfig font_cfg;
   font_cfg.OversampleH = 2;
   font_cfg.OversampleV = 2;
@@ -258,23 +425,27 @@ void configure_style() {
   const auto add_font_with_icons = [&](const fs::path &path, float size) -> ImFont * {
     ImFont *font = io.Fonts->AddFontFromFileTTF(path.c_str(), size, &font_cfg);
     if (font != nullptr) {
-      icon_add_font(size, true, font);
+      icon_add_font(size, true);
     }
     return font;
   };
-  if (ImFont *font = add_font_with_icons(fonts_dir / "Inter-Regular.ttf", 16.0f); font != nullptr) {
-    g_ui_font = font;
-    io.FontDefault = font;
+  if (ui_font_path.has_value()) {
+    if (ImFont *font = add_font_with_icons(*ui_font_path, 16.0f); font != nullptr) {
+      g_ui_font = font;
+      io.FontDefault = font;
+    }
   }
-  g_ui_bold_font = add_font_with_icons(fonts_dir / "Inter-SemiBold.ttf", 16.75f);
-  if (g_ui_font == nullptr) {
-    if (ImFont *font = add_font_with_icons(fonts_dir / "JetBrainsMono-Medium.ttf", 15.75f); font != nullptr) {
+  if (ui_bold_font_path.has_value()) {
+    g_ui_bold_font = add_font_with_icons(*ui_bold_font_path, 16.75f);
+  }
+  if (g_ui_font == nullptr && mono_font_path.has_value()) {
+    if (ImFont *font = add_font_with_icons(*mono_font_path, 15.75f); font != nullptr) {
       g_mono_font = font;
       io.FontDefault = font;
     }
   }
-  if (g_mono_font == nullptr) {
-    g_mono_font = add_font_with_icons(fonts_dir / "JetBrainsMono-Medium.ttf", 15.75f);
+  if (g_mono_font == nullptr && mono_font_path.has_value()) {
+    g_mono_font = add_font_with_icons(*mono_font_path, 15.75f);
   }
   if (g_ui_bold_font == nullptr) {
     g_ui_bold_font = g_ui_font;
@@ -375,6 +546,16 @@ UiMetrics compute_ui_metrics(const ImVec2 &size, float top_offset, float sidebar
   return ui;
 }
 
+template <size_t N>
+void copy_to_buffer(const std::string &value, std::array<char, N> *buffer) {
+  buffer->fill('\0');
+  if constexpr (N > 0) {
+    const size_t count = std::min(value.size(), N - 1);
+    std::copy_n(value.data(), count, buffer->data());
+    (*buffer)[count] = '\0';
+  }
+}
+
 void sync_ui_state(UiState *state, const SketchLayout &layout) {
   const bool initializing = state->tabs.empty();
   state->tabs.resize(layout.tabs.size());
@@ -408,13 +589,20 @@ void resize_tab_pane_state(TabUiState *tab_state, size_t pane_count) {
 }
 
 void sync_route_buffers(UiState *state, const AppSession &session) {
-  state->route_buffer = session.route_name;
-  state->data_dir_buffer = session.data_dir;
+  copy_to_buffer(session.route_name, &state->route_buffer);
+  copy_to_buffer(session.data_dir, &state->data_dir_buffer);
 }
 
 void sync_stream_buffers(UiState *state, const AppSession &session) {
-  state->stream_address_buffer = session.stream_source.address;
+  copy_to_buffer(session.stream_source.address, &state->stream_address_buffer);
+  copy_to_buffer(session.stream_source.panda.serial, &state->panda_serial_buffer);
+  copy_to_buffer(session.stream_source.socketcan.device, &state->socketcan_device_buffer);
   state->stream_source_kind = session.stream_source.kind;
+  for (size_t i = 0; i < session.stream_source.panda.buses.size(); ++i) {
+    state->panda_can_speed_kbps[i] = session.stream_source.panda.buses[i].can_speed_kbps;
+    state->panda_data_speed_kbps[i] = session.stream_source.panda.buses[i].data_speed_kbps;
+    state->panda_can_fd[i] = session.stream_source.panda.buses[i].can_fd;
+  }
   state->stream_buffer_seconds = session.stream_buffer_seconds;
 }
 
@@ -423,8 +611,8 @@ fs::path default_layout_save_path(const AppSession &session) {
 }
 
 void sync_layout_buffers(UiState *state, const AppSession &session) {
-  state->load_layout_buffer = session.layout_path.empty() ? std::string() : session.layout_path.string();
-  state->save_layout_buffer = default_layout_save_path(session).string();
+  copy_to_buffer(session.layout_path.empty() ? std::string() : session.layout_path.string(), &state->load_layout_buffer);
+  copy_to_buffer(default_layout_save_path(session).string(), &state->save_layout_buffer);
 }
 
 const WorkspaceTab *app_active_tab(const SketchLayout &layout, const UiState &state) {
@@ -447,11 +635,15 @@ TabUiState *app_active_tab_state(UiState *state) {
 
 std::string pane_window_name(int tab_runtime_id, int pane_index, const Pane &pane) {
   const char *title = pane.title.empty() ? UNTITLED_PANE_TITLE : pane.title.c_str();
-  return util::string_format("%s###tab%d_pane%d", title, tab_runtime_id, pane_index);
+  char buf[256];
+  std::snprintf(buf, sizeof(buf), "%s###tab%d_pane%d", title, tab_runtime_id, pane_index);
+  return buf;
 }
 
 std::string tab_item_label(const WorkspaceTab &tab, int tab_runtime_id) {
-  return util::string_format("%s##workspace_tab_%d", tab.tab_name.c_str(), tab_runtime_id);
+  char buf[256];
+  std::snprintf(buf, sizeof(buf), "%s##workspace_tab_%d", tab.tab_name.c_str(), tab_runtime_id);
+  return buf;
 }
 
 void request_tab_selection(UiState *state, int tab_index) {
@@ -463,7 +655,7 @@ void begin_rename_tab(const SketchLayout &layout, UiState *state, int tab_index)
   if (tab_index < 0 || tab_index >= static_cast<int>(layout.tabs.size())) {
     return;
   }
-  state->rename_tab_buffer = layout.tabs[static_cast<size_t>(tab_index)].tab_name;
+  copy_to_buffer(layout.tabs[static_cast<size_t>(tab_index)].tab_name, &state->rename_tab_buffer);
   state->rename_tab_index = tab_index;
   state->focus_rename_tab_input = true;
   request_tab_selection(state, tab_index);
@@ -475,7 +667,9 @@ void cancel_rename_tab(UiState *state) {
 }
 
 ImGuiID dockspace_id_for_tab(int tab_runtime_id) {
-  return ImHashStr(util::string_format("jotpluggler_dockspace_%d", tab_runtime_id).c_str());
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "jotpluggler_dockspace_%d", tab_runtime_id);
+  return ImHashStr(buf);
 }
 
 bool curve_has_local_samples(const Curve &curve) {
@@ -640,7 +834,7 @@ std::string next_tab_name(const SketchLayout &layout, const std::string &base_na
   if (base_name == "tab" || base_name == "tab1") {
     int max_suffix = 0;
     for (const WorkspaceTab &tab : layout.tabs) {
-      if (tab.tab_name.size() > 3 && util::starts_with(tab.tab_name, "tab")) {
+      if (tab.tab_name.size() > 3 && tab.tab_name.rfind("tab", 0) == 0) {
         const std::string suffix = tab.tab_name.substr(3);
         if (!suffix.empty() && std::all_of(suffix.begin(), suffix.end(), ::isdigit)) {
           max_suffix = std::max(max_suffix, std::stoi(suffix));
@@ -692,7 +886,7 @@ bool active_tab_has_map_pane(const SketchLayout &layout) {
   const int tab_index = std::clamp(layout.current_tab_index, 0, static_cast<int>(layout.tabs.size()) - 1);
   const WorkspaceTab &tab = layout.tabs[static_cast<size_t>(tab_index)];
   return std::any_of(tab.panes.begin(), tab.panes.end(), [](const Pane &pane) {
-    return pane_kind_is_special(pane.kind);
+    return pane_is_special(pane);
   });
 }
 
@@ -815,11 +1009,7 @@ void draw_sidebar(AppSession *session, const UiMetrics &ui, UiState *state, bool
     }
     ImGui::SeparatorText("Layout");
     ImGui::SetNextItemWidth(-FLT_MIN);
-    const std::string layout_combo_label = [&] {
-      const std::string base = session->layout_path.empty() ? std::string("untitled") : session->layout_path.stem().string();
-      return state->layout_dirty ? base + " *" : base;
-    }();
-    if (ImGui::BeginCombo("##layout_combo", layout_combo_label.c_str())) {
+    if (ImGui::BeginCombo("##layout_combo", layout_combo_label(*session, *state).c_str())) {
       if (ImGui::Selectable("New Layout")) {
         start_new_layout(session, state);
       }
@@ -857,7 +1047,7 @@ void draw_sidebar(AppSession *session, const UiMetrics &ui, UiState *state, bool
 
     ImGui::SeparatorText("Data Sources");
     ImGui::SetNextItemWidth(-FLT_MIN);
-    input_text_with_hint_string("##browser_filter", "Search...", &state->browser_filter);
+    ImGui::InputTextWithHint("##browser_filter", "Search...", state->browser_filter.data(), state->browser_filter.size());
     const float footer_height = ImGui::GetFrameHeightWithSpacing()
                               + ImGui::GetTextLineHeightWithSpacing()
                               + 16.0f
@@ -866,12 +1056,12 @@ void draw_sidebar(AppSession *session, const UiMetrics &ui, UiState *state, bool
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 2.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 3.0f));
     if (ImGui::BeginChild("##timeseries_browser", ImVec2(0.0f, browser_height), true)) {
-      const std::string filter = lowercase_copy(state->browser_filter);
+      const std::string filter = lowercase(state->browser_filter.data());
       std::vector<std::string> visible_paths;
       for (const BrowserNode &node : session->browser_nodes) {
         collect_visible_leaf_paths(node, filter, &visible_paths);
       }
-      for (const SpecialItemSpec &spec : kSpecialItemSpecs) {
+      for (const SpecialItemSpec &spec : special_item_specs()) {
         draw_browser_special_item(spec.id, spec.label);
       }
       ImGui::Dummy(ImVec2(0.0f, 2.0f));
@@ -1013,13 +1203,17 @@ bool app_add_curve_to_active_pane(AppSession *session, UiState *state, const std
   return add_path_curve_to_pane(session, state, tab_state->active_pane_index, path);
 }
 
+bool pane_is_empty_for_special_item(const Pane &pane) {
+  return pane.kind == PaneKind::Plot && pane.curves.empty();
+}
+
 bool apply_special_item_to_pane(WorkspaceTab *tab, TabUiState *tab_state, int pane_index, std::string_view item_id) {
   if (tab == nullptr || tab_state == nullptr) return false;
   if (pane_index < 0 || pane_index >= static_cast<int>(tab->panes.size())) return false;
   const SpecialItemSpec *spec = special_item_spec(item_id);
   if (spec == nullptr) return false;
   Pane &pane = tab->panes[static_cast<size_t>(pane_index)];
-  if (!((pane.kind == PaneKind::Plot && pane.curves.empty()) || pane_kind_is_special(pane.kind))) {
+  if (!(pane_is_empty_for_special_item(pane) || pane_kind_is_special(pane.kind))) {
     return false;
   }
   if (pane.kind == spec->kind && (spec->kind != PaneKind::Camera || pane.camera_view == spec->camera_view)) {
@@ -1148,7 +1342,7 @@ void rename_runtime_tab(SketchLayout *layout, UiState *state) {
   if (state->rename_tab_index < 0 || state->rename_tab_index >= static_cast<int>(layout->tabs.size())) {
     return;
   }
-  layout->tabs[static_cast<size_t>(state->rename_tab_index)].tab_name = state->rename_tab_buffer;
+  layout->tabs[static_cast<size_t>(state->rename_tab_index)].tab_name = state->rename_tab_buffer.data();
   state->status_text = "Renamed tab";
   layout->current_tab_index = state->rename_tab_index;
   cancel_rename_tab(state);
@@ -1169,9 +1363,10 @@ void draw_inline_tab_editor(AppSession *session, UiState *state, const ImRect &t
     ImGui::SetKeyboardFocusHere();
     state->focus_rename_tab_input = false;
   }
-  const bool submitted = input_text_string("##rename_tab_inline",
-                                           &state->rename_tab_buffer,
-                                           ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+  const bool submitted = ImGui::InputText("##rename_tab_inline",
+                                          state->rename_tab_buffer.data(),
+                                          state->rename_tab_buffer.size(),
+                                          ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
   const bool active = ImGui::IsItemActive();
   const bool escape = active && ImGui::IsKeyPressed(ImGuiKey_Escape);
   const bool deactivated = ImGui::IsItemDeactivated();
@@ -1250,7 +1445,7 @@ std::optional<PaneDropAction> draw_pane_drop_target(int tab_index, int pane_inde
           return deliver(std::move(action));
         }
       }
-      if (zone.zone != PaneDropZone::Center || (target_pane.kind == PaneKind::Plot && target_pane.curves.empty()) || pane_kind_is_special(target_pane.kind)) {
+      if (zone.zone != PaneDropZone::Center || pane_is_empty_for_special_item(target_pane) || pane_kind_is_special(target_pane.kind)) {
         if (const ImGuiPayload *p = try_accept("JOTP_SPECIAL_ITEM"); p && p->Delivery) {
           PaneDropAction action;
           action.special_item_id = static_cast<const char *>(p->Data);
@@ -1384,9 +1579,8 @@ bool apply_pane_drop_action(AppSession *session, UiState *state, const PaneDropA
       if (action.target_pane_index < 0 || action.target_pane_index >= static_cast<int>(tab->panes.size())) {
         return false;
       }
-      if (!((tab->panes[static_cast<size_t>(action.target_pane_index)].kind == PaneKind::Plot
-             && tab->panes[static_cast<size_t>(action.target_pane_index)].curves.empty())
-             || pane_kind_is_special(tab->panes[static_cast<size_t>(action.target_pane_index)].kind))) {
+      if (!(pane_is_empty_for_special_item(tab->panes[static_cast<size_t>(action.target_pane_index)])
+            || pane_kind_is_special(tab->panes[static_cast<size_t>(action.target_pane_index)].kind))) {
         state->status_text = std::string(special_item_label(action.special_item_id)) + " can only replace another special pane or use an empty pane";
         return false;
       }
@@ -1834,6 +2028,7 @@ int run(const Options &options) {
     .layout = options.layout.empty() ? make_empty_layout() : load_sketch_layout(layout_path),
   };
   UiState ui_state;
+  ui_state.start_cabana = options.start_cabana;
   if (!layout_path.empty() && !session.autosave_path.empty() && fs::exists(session.autosave_path)) {
     session.layout = load_sketch_layout(session.autosave_path);
     ui_state.layout_dirty = true;
