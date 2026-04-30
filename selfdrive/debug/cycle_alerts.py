@@ -36,7 +36,7 @@ def cycle_alerts(duration=200, is_metric=False):
   ]
 
   # debug alerts
-  alerts = [
+  alerts += [
     #(EventName.highCpuUsage, ET.NO_ENTRY),
     #(EventName.lowMemory, ET.PERMANENT),
     #(EventName.overheat, ET.PERMANENT),
