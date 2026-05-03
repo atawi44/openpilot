@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 import numpy as np
 
-from openpilot.common.pid import PIDController
+# Lumped-parameter thermal model: T_eq = T_ambient + P * R_th
+# R_th = 3.5 °C/W - flat above 30% fan, fitted from fleet data
+# T_LMH = 90 °C - LMH-DCVS trips at 95°C, 5°C safety margin
+# Fan is mapped from thermal headroom: how far current temp is from the LMH limit.
+R_TH = 3.5   # °C/W
+T_LMH = 90.0 # 5°C safety margin from 95°C LMH-DCVS trip point
+HEADROOM_BP = [0, 5, 12, 18, 25]
+FAN_BP      = [100, 90, 75, 30, 0]
 
 
 class FanController:
   def __init__(self, rate: int) -> None:
-    self.last_ignition = False
-    self.controller = PIDController(k_p=0, k_i=4e-3, rate=rate)
+    pass
 
   def update(self, cur_temp: float, ignition: bool) -> int:
-    self.controller.pos_limit = 100 if ignition else 30
-    self.controller.neg_limit = 30 if ignition else 0
-
-    if ignition != self.last_ignition:
-      self.controller.reset()
-    self.last_ignition = ignition
-
-    return int(self.controller.update(
-                 error=(cur_temp - 75),  # temperature setpoint in C
-                 feedforward=np.interp(cur_temp, [60.0, 100.0], [0, 100])
-              ))
+    if not ignition:
+      return int(np.clip(np.interp(T_LMH - cur_temp, HEADROOM_BP, FAN_BP), 0, 30))
+    return int(np.clip(np.interp(T_LMH - cur_temp, HEADROOM_BP, FAN_BP), 30, 100))
